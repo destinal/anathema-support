@@ -1,7 +1,9 @@
 # anathema-support
 
 Test tools for [Anathema](https://github.com/summythq/anathema) (macOS 27 on regular PCs) that cannot live in its
-MIT-licensed repository. Right now that is one thing: two patches for QEMU.
+MIT-licensed repository, and notes on running a macOS 27 guest in QEMU: two patches for QEMU, and
+[recipes](qemu/RECIPES.md) for devices stock QEMU already has that macOS 27 drives with its own drivers (host folder
+sharing over virtio-fs, panic reporting over pvpanic).
 
 Licence: **GPL-2.0-or-later**, the same terms as QEMU, which the patches change (see [COPYING](COPYING)). Nothing
 here is used by Anathema's loader, kexts or installer; it only builds the QEMU that tests them.
@@ -50,4 +52,5 @@ the highest offset down, goes round between two of them for ever. With `0002` ap
 devices start. Legacy VirtIO devices (`disable-modern=on`) work on stock QEMU and do not need the patch.
 
 Tested with macOS 27.3 under KVM: boot from `virtio-blk-pci`, network on `virtio-net-pci`, sound on
-`virtio-sound-pci`, and adb over a modern `virtio-serial-pci` console.
+`virtio-sound-pci`, and adb over a modern `virtio-serial-pci` console. Host folder sharing over `vhost-user-fs-pci` needs it too: see
+[qemu/RECIPES.md](qemu/RECIPES.md).
