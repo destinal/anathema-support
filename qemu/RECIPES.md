@@ -1,12 +1,14 @@
 # QEMU recipes for a macOS 27 guest
 
-Two devices that stock QEMU already has and that macOS 27.3 already has drivers for. Neither is a patch to QEMU: each
+Devices that stock QEMU already has and that macOS 27.3 already has drivers for. Neither is a patch to QEMU: each
 is a few command-line options, plus what the Anathema image needs to carry.
 
 | recipe | QEMU device | Apple's driver (27.3 KDK) | what it gives you |
 |---|---|---|---|
 | [Host folder sharing](#host-folder-sharing-virtio-fs) | `vhost-user-fs-pci` + `virtiofsd` | `AppleVirtIOFS`, inside `AppleVirtIO.kext` | A host folder mounted in the guest: copy builds and test files in without rebuilding the disk image. |
 | [Panic reporting](#panic-reporting-pvpanic) | `pvpanic` (ISA, ACPI `QEMU0001`) | `ApplePVPanicISA`, in `ApplePVPanic.kext` | QEMU learns of a kernel panic directly: it pauses the guest and QMP says `guest-panicked`. No reading of the serial log. |
+| [Host-guest sockets](#host-guest-sockets-vsock) | `vhost-vsock-pci` | `AppleVirtIOSocket`, inside `AppleVirtIO.kext` | `AF_VSOCK` stream sockets between host and guest with no network: a channel for test harnesses and tools. |
+| [Keyboard, tablet and mouse](#keyboard-tablet-and-mouse-virtio-input) | `virtio-keyboard-pci`, `virtio-tablet-pci`, `virtio-mouse-pci` | `AppleVirtIOInput`, inside `AppleVirtIO.kext` | Input without the USB controller. |
 
 Tested with macOS 27.3 (26C5056a) under KVM on a Linux host, QEMU v11.1.4.
 
@@ -119,3 +121,81 @@ Clean boots were otherwise unchanged.
 Triggers that do *not* work on a release 27.3 kernel, for anyone looking for a test switch: dtrace's `panic()`
 (destructive actions are refused with SIP on), and QMP `inject-nmi` (with `debug=0x14e` the NMI is only counted,
 `machdep.misc.nmis`).
+
+## Host-guest sockets (vsock)
+
+### QEMU
+
+    -device vhost-vsock-pci,guest-cid=42
+
+- The CID has to be unique among the host's running VMs; the host itself is CID 2.
+- The host needs `/dev/vhost-vsock` (module `vhost_vsock`). It is a modern-only device, so it needs the
+  [`0002`](patches/0002-hw-pci-capabilities-ascending.patch) QEMU.
+
+### Guest
+
+Nothing to build: `AppleVirtIOSocket` attaches by itself, and `AF_VSOCK` is 40 on macOS. Its `struct sockaddr_vm`
+is Linux's with a leading length byte: `svm_len`, `svm_family`, a 16-bit reserved field, `svm_port`, `svm_cid`.
+
+One setting matters, the guest's vsock receive space:
+
+    sysctl -w net.vsock.recvspace=262144     # default 524288
+
+With the default, a stream from a Linux host socket that uses the default buffer (256 KiB) stops for good after
+exactly 256 KiB:
+
+- xnu's `vsock_soreceive` sends a credit update only once the reader is within one packet (64 KiB) of the space it
+  last advertised, 512 KiB.
+- The Linux host never sends more than its own socket buffer. The two never meet.
+
+Either lower the guest's receive space as above (Anathema's boot-fix script does that at every boot) or raise the
+host socket's `SO_VM_SOCKETS_BUFFER_SIZE` to 512 KiB or more. Guest-to-host streams, and request/response traffic,
+are not affected: each guest packet carries the credit along.
+
+### What was seen
+
+Headless guest, host side in Python (`socket.AF_VSOCK`), guest side a 20-line Perl script:
+
+- connections in both directions
+- with the setting: 512 MiB host-to-guest, every byte counted by the guest
+- guest-to-host at about 247 MB/s
+- without it: the 256 KiB stall, whatever the guest's `SO_RCVBUF` or read size
+
+## Keyboard, tablet and mouse (virtio-input)
+
+### QEMU
+
+    -device virtio-keyboard-pci -device virtio-tablet-pci [-device virtio-mouse-pci]
+
+These are modern-only devices, so they need the [`0002`](patches/0002-hw-pci-capabilities-ascending.patch) QEMU.
+
+### Guest
+
+`AppleVirtIOInput` attaches to each device and names its type from the device. QEMU's tablet comes up as
+`Trackpad`, its mouse as `Mouse` and its keyboard as `Keyboard`. Each publishes an `IOHIDInterface`, but nothing
+used those interfaces:
+
+- In the kernel, `IOHIDEventDriver`'s keyboard and pointer personalities match only an interface carrying
+  `HIDDefaultBehavior`. USB HID devices get that property from their own personality (`IOUSBHostHIDDevice`,
+  "Generic Keyboard"); the `AppleVirtIOInput*` personalities do not have it.
+- In user space, the DriverKit HID driver that would take these interfaces does not run in Anathema's images.
+
+Anathema's kext collection build adds `HIDDefaultBehavior = ""` to the three `AppleVirtIOInput*` personalities.
+`IOHIDEventDriver` then attaches to each interface, and WindowServer opens them.
+
+### What was seen
+
+Desktop guest with only the virtio devices, no USB input:
+
+- the tablet moved the pointer to the expected place and clicked
+- the keyboard typed into TextEdit (spell check underlined the text)
+- the relative mouse moved the pointer
+- Cmd-S saved the file
+
+Not tried: scrolling, and trackpad gestures (QEMU has no way to send them).
+
+### Driving them from QMP
+
+`input-send-event` without `device` routes each event to the one device of its kind: keys to the keyboard,
+absolute moves to the tablet, relative moves to the mouse. Avoid giving `device` with `-display none`: QEMU v11.1.4
+then exits at once with "Property 'qemu-fixed-text-console.device' not found".
