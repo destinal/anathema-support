@@ -9,6 +9,7 @@ is a few command-line options, plus what the Anathema image needs to carry.
 | [Panic reporting](#panic-reporting-pvpanic) | `pvpanic` (ISA, ACPI `QEMU0001`) | `ApplePVPanicISA`, in `ApplePVPanic.kext` | QEMU learns of a kernel panic directly: it pauses the guest and QMP says `guest-panicked`. No reading of the serial log. |
 | [Host-guest sockets](#host-guest-sockets-vsock) | `vhost-vsock-pci` | `AppleVirtIOSocket`, inside `AppleVirtIO.kext` | `AF_VSOCK` stream sockets between host and guest with no network: a channel for test harnesses and tools. |
 | [Keyboard, tablet and mouse](#keyboard-tablet-and-mouse-virtio-input) | `virtio-keyboard-pci`, `virtio-tablet-pci`, `virtio-mouse-pci` | `AppleVirtIOInput`, inside `AppleVirtIO.kext` | Input without the USB controller. |
+| [Kernel debugging over the network](#kernel-debugging-over-the-network-kdp) | `virtio-net-pci` + a UDP forward | `AppleVirtIONetwork` as the KDP link | Apple's own kernel debugger protocol, the one a real PC would use over Ethernet: kernel memory and registers from a stopped kernel. |
 
 Tested with macOS 27.3 (26C5056a) under KVM on a Linux host, QEMU v11.1.4.
 
@@ -199,3 +200,59 @@ Not tried: scrolling, and trackpad gestures (QEMU has no way to send them).
 `input-send-event` without `device` routes each event to the one device of its kind: keys to the keyboard,
 absolute moves to the tablet, relative moves to the mouse. Avoid giving `device` with `-display none`: QEMU v11.1.4
 then exits at once with "Property 'qemu-fixed-text-console.device' not found".
+
+## Kernel debugging over the network (KDP)
+
+QEMU's own gdbstub (`-gdb tcp::1234`) is the better tool in a VM:
+- it works from the first instruction (firmware, loader, early kernel);
+- it works with the kernel wedged and interrupts off, and has hardware watchpoints;
+- it needs nothing from the guest.
+
+KDP is what debugging looks like on a real PC, where there is no gdbstub, and it is worth having working before
+that is needed. In a VM it takes two guest changes that are **test-only** and that Anathema does not ship.
+
+### QEMU
+
+    -netdev user,id=n0,hostfwd=udp:127.0.0.1:41139-:41139 -device virtio-net-pci,netdev=n0
+
+If the guest also has the [pvpanic](#panic-reporting-pvpanic) device, use `-action panic=none`. Entering the
+debugger runs the same platform hook as a panic, so `pause` freezes the VM before it can answer.
+
+### Guest
+
+- **The link.** `AppleVirtIONetwork` implements the polled send and receive the kernel debugger uses and attaches
+  itself as `IOKernelDebugger` (`IOPrimaryDebugPort`), so the virtio NIC is the KDP link without any work.
+- **Boot argument.** `debug=` with `DB_NMI` (0x4) makes an NMI enter the debugger.
+- **The kernel must know it is in a VM.** XNU's `NMIInterruptHandler` enters the debugger on an injected NMI only
+  when it is `virtualized`, that is, when CPUID.1:ECX bit 31 is set. Anathema's early CPUID hook clears that bit, so
+  this needs a test build that leaves it. With it, `kern.hv_vmm_present` is 1, and that changes behaviour across
+  the whole image.
+- **SIP must allow the kernel debugger** (`CSR_ALLOW_KERNEL_DEBUGGER`, 0x8, passed as `boot_args.csrActiveConfig`
+  with `kBootArgsFlagCSRActiveConfig`). Without it the kernel treats a debugger entry like a panic: it writes the
+  panic log and stackshot, then reboots. **This relaxes SIP: test machines only.**
+
+### Connecting
+
+    (qemu) nmi                          # or QMP {"execute": "inject-nmi"}
+    kdp.py --kernel KERNEL info str version read version 48 regs 0
+
+The serial console shows "Debugger called: <requested by NMI>", then "Waiting for remote debugger connection.".
+
+- **Client.** lldb's `kdp-remote` is the usual client, but on Linux (lldb 23.1.5) it never sends a packet: it hangs
+  before it opens a socket. Anathema has a small Python client, `tools/m27/kdp/kdp.py` (on its development branch).
+  It runs `info`, `read ADDR|SYMBOL LEN`, `str`, `regs [CPU]`, then disconnects, which resumes the kernel.
+- **Protocol notes:**
+  - The two reply ports in `KDP_CONNECT` are in network byte order; every other field is little-endian.
+  - The kernel replies to the address the request came from, at those ports.
+  - Within a session it checks sequence numbers ("kdp: bad sequence 99 (want 1)" on the console).
+
+### What was seen
+
+Headless guest, test stick with both changes:
+- the NMI stopped the kernel and the client connected at once
+- KDP protocol 12, 4 CPUs, the kernel version string and UUID
+- the `version` symbol read from kernel memory
+- CPU 0's registers (`rip` in `machine_idle`)
+- a disconnect that resumed the guest in the same boot
+
+Not tried: breakpoints, kernel core dumps over the network, and lldb's KDP from macOS.
