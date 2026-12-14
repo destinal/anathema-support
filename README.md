@@ -4,7 +4,8 @@ Test tools for [Anathema](https://github.com/summythq/anathema) (macOS 27 on reg
 MIT-licensed repository, and notes on running a macOS 27 guest in QEMU: two patches for QEMU, and
 [recipes](qemu/RECIPES.md) for devices stock QEMU already has that macOS 27 drives with its own drivers (host folder
 sharing over virtio-fs, panic reporting over pvpanic, host-guest sockets over vsock, a virtio keyboard,
-tablet and mouse, and kernel debugging over KDP).
+tablet and mouse, and kernel debugging over KDP). [qemu/PASSTHROUGH.md](qemu/PASSTHROUGH.md) has research notes on passing real PCI devices
+to the guest (VFIO), with a script that shows which of a machine's devices macOS 27's x86 drivers would take.
 
 Licence: **GPL-2.0-or-later**, the same terms as QEMU, which the patches change (see [COPYING](COPYING)). Nothing
 here is used by Anathema's loader, kexts or installer; it only builds the QEMU that tests them.
